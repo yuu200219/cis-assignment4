@@ -1,0 +1,256 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Assignment 4 - One Lambda to Role them all. Role broker Lambda (time-boxed AssumeRole
+  permission + email approval) and optional signed-commit code updater.
+
+Parameters:
+  TargetUserName:
+    Type: String
+    Description: IAM user that loses / temporarily regains AssumeRole (your user)
+  RoleArns:
+    Type: CommaDelimitedList
+    Description: ARNs of the Assignment 2 roles the user may assume during a grant
+  EmailFrom:
+    Type: String
+    Description: SES-verified sender address
+  EmailTo:
+    Type: String
+    Description: Where notifications / approval requests go (you)
+  ApprovalMode:
+    Type: String
+    AllowedValues: [auto, email]
+    Default: email
+    Description: auto = grant on invoke + notify (Part 2); email = Allow/Deny buttons (Bonus 2)
+  GrantMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 5
+    MaxValue: 720
+  UpdaterImageUri:
+    Type: String
+    Default: ""
+    Description: (Bonus 1) ECR image URI of the code updater. Empty = don't create it.
+  RepoUrl:
+    Type: String
+    Default: ""
+    Description: (Bonus 1) git URL to deploy the broker code from
+  SourceDir:
+    Type: String
+    Default: lambda/access_broker
+  RequiredSigners:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  GitTokenSecretArn:
+    Type: String
+    Default: ""
+    Description: (Bonus 1, optional) Secrets Manager secret holding a token for a private repo
+
+Conditions:
+  HasUpdater: !Not [!Equals [!Ref UpdaterImageUri, ""]]
+  HasGitToken: !Not [!Equals [!Ref GitTokenSecretArn, ""]]
+
+Resources:
+  # ------------------------------------------------------------------ state for Bonus 2
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-requests"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: request_id, AttributeType: S}]
+      KeySchema: [{AttributeName: request_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  # ------------------------------------------------------------------ the broker
+  BrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: broker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteTheTemporaryPolicyOnThisUserOnly
+                Effect: Allow
+                Action: iam:PutUserPolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${TargetUserName}"
+              - Sid: SendMailOnlyFromConfiguredAddress
+                Effect: Allow
+                Action: [ses:SendEmail, ses:SendRawEmail]
+                Resource: "*"
+                Condition:
+                  StringEquals: {"ses:FromAddress": !Ref EmailFrom}
+              - Sid: Requests
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt RequestsTable.Arn
+              - Sid: ReadOwnUrl
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/function-url"
+
+  BrokerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Runtime: python3.12
+      Handler: app.handler
+      Role: !GetAtt BrokerRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      # Placeholder: real code is pushed by deploy.sh (or by the code updater, Bonus 1)
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              raise RuntimeError("code not deployed yet - run deploy.sh")
+      Environment:
+        Variables:
+          TARGET_USER: !Ref TargetUserName
+          ROLE_ARNS: !Join [",", !Ref RoleArns]
+          EMAIL_FROM: !Ref EmailFrom
+          EMAIL_TO: !Ref EmailTo
+          APPROVAL_MODE: !Ref ApprovalMode
+          GRANT_MINUTES: !Ref GrantMinutes
+          TABLE_NAME: !Ref RequestsTable
+          URL_PARAM: !Sub "/${AWS::StackName}/function-url"
+
+  # Public HTTPS endpoint for the Allow / Deny buttons. Auth is the one-time token in the link.
+  BrokerUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt BrokerFunction.Arn
+      AuthType: NONE
+
+  BrokerUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  # Since Oct 2025 function URLs also need lambda:InvokeFunction. InvokedViaFunctionUrl keeps
+  # this from allowing anyone to invoke the function directly (i.e. to *request* access).
+  BrokerUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BrokerFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  FunctionUrlParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${AWS::StackName}/function-url"
+      Type: String
+      Value: !GetAtt BrokerUrl.FunctionUrl
+
+  # ------------------------------------------------------------------ what your IAM user gets
+  RequesterPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${AWS::StackName}-requester"
+      Users: [!Ref TargetUserName]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: MayAskForAccess
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt BrokerFunction.Arn
+          - Sid: MayTriggerVerifiedDeploys
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-updater"
+          # Without these the whole exercise is theatre: the user could just rewrite the broker
+          # or grant themselves the permission directly.
+          - Sid: CannotTamperWithTheBrokerOrUpdater
+            Effect: Deny
+            Action:
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:DeleteFunction
+              - lambda:CreateAlias
+              - lambda:UpdateAlias
+            Resource:
+              - !GetAtt BrokerFunction.Arn
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-updater"
+          # Our admin rights come from the shared group, so adding Allows never helps an attacker:
+          # only removing/rewriting the inline DENY does. Protect exactly that. The broker's own
+          # role is a different principal, so these denies don't affect it.
+          - Sid: CannotRemoveOrRewriteOwnDeny
+            Effect: Deny
+            Action: [iam:PutUserPolicy, iam:DeleteUserPolicy]
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${TargetUserName}"
+          - Sid: CannotRewriteBrokerState
+            Effect: Deny
+            Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
+            Resource: !GetAtt RequestsTable.Arn
+
+  # ------------------------------------------------------------------ Bonus 1: code updater
+  UpdaterRole:
+    Type: AWS::IAM::Role
+    Condition: HasUpdater
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: update-broker-code-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [lambda:GetFunction, lambda:UpdateFunctionCode, lambda:TagResource]
+                Resource: !GetAtt BrokerFunction.Arn
+              - !If
+                - HasGitToken
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref GitTokenSecretArn
+                - !Ref AWS::NoValue
+
+  UpdaterFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasUpdater
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-updater"
+      PackageType: Image
+      Code: {ImageUri: !Ref UpdaterImageUri}
+      Role: !GetAtt UpdaterRole.Arn
+      Timeout: 120
+      MemorySize: 1024
+      EphemeralStorage: {Size: 1024}
+      Environment:
+        Variables:
+          REPO_URL: !Ref RepoUrl
+          SOURCE_DIR: !Ref SourceDir
+          TARGET_FUNCTION: !Ref BrokerFunction
+          REQUIRED_SIGNERS: !Ref RequiredSigners
+          GIT_TOKEN_SECRET: !If [HasGitToken, !Ref GitTokenSecretArn, ""]
+
+Outputs:
+  BrokerFunctionName:
+    Value: !Ref BrokerFunction
+  FunctionUrl:
+    Value: !GetAtt BrokerUrl.FunctionUrl
+  UpdaterFunctionName:
+    Condition: HasUpdater
+    Value: !Ref UpdaterFunction
