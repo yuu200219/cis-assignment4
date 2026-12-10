@@ -49,11 +49,17 @@ class VerificationError(Exception):
 
 def run(cmd, cwd=None, env=None, check=True):
     # Ignore any system/global git config so nothing outside this function influences verification.
-    env = {**(env or os.environ), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_TERMINAL_PROMPT": "0"}
+    env = {
+        **(env or os.environ),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=False)
     if check and p.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd[:3])}... failed: {p.stderr.decode(errors='replace')[-800:]}")
+        raise RuntimeError(
+            f"{' '.join(cmd[:3])}... failed: {p.stderr.decode(errors='replace')[-800:]}"
+        )
     return p
 
 
@@ -62,6 +68,10 @@ def load_trusted_keys(gnupghome: str) -> dict:
     """Import every trusted_keys/<contributor>.asc. Returns {fingerprint: contributor}.
     Subkey fingerprints map to the same contributor, so signing subkeys work too."""
     env = {**os.environ, "GNUPGHOME": gnupghome}
+    # gnupg2-minimal on Lambda ships no gpg-agent. Importing public keys and verifying
+    # signatures never need the agent (only secret keys do), so tell gpg not to start it.
+    # Written to gpg.conf so it also applies when git itself calls gpg for verify-commit/tag.
+    Path(gnupghome, "gpg.conf").write_text("no-autostart\n")
     fpr_to_name = {}
     files = sorted(KEYS_DIR.glob("*.asc"))
     if not files:
@@ -69,7 +79,9 @@ def load_trusted_keys(gnupghome: str) -> dict:
     for f in files:
         name = f.stem
         run(["gpg", "--batch", "--quiet", "--import", str(f)], env=env)
-        out = run(["gpg", "--batch", "--with-colons", "--show-keys", str(f)], env=env).stdout.decode()
+        out = run(
+            ["gpg", "--batch", "--with-colons", "--show-keys", str(f)], env=env
+        ).stdout.decode()
         for line in out.splitlines():
             if line.startswith("fpr:"):
                 fpr_to_name[line.split(":")[9].upper()] = name
@@ -78,7 +90,8 @@ def load_trusted_keys(gnupghome: str) -> dict:
 
 def parse_validsig(status_output: str) -> str | None:
     """From gpg --status-fd output, return the PRIMARY key fingerprint of a good signature,
-    or None if the signature isn't good. Any BADSIG / ERRSIG / EXPKEYSIG / REVKEYSIG fails."""
+    or None if the signature isn't good. Any BADSIG / ERRSIG / EXPKEYSIG / REVKEYSIG fails.
+    """
     good, primary = False, None
     for line in status_output.splitlines():
         parts = line.split()
@@ -90,7 +103,7 @@ def parse_validsig(status_output: str) -> str | None:
         if kw == "GOODSIG":
             good = True
         if kw == "VALIDSIG" and len(parts) >= 12:
-            primary = parts[11].upper()   # VALIDSIG <fpr> ... <primary-key-fpr>
+            primary = parts[11].upper()  # VALIDSIG <fpr> ... <primary-key-fpr>
     return primary if good else None
 
 
@@ -110,7 +123,12 @@ def signers_of(repo: str, commit: str, gnupghome: str, trusted: dict) -> dict:
 
     # 2) signed annotated tags pointing at the commit
     refs = run(
-        ["git", "for-each-ref", "refs/tags", "--format=%(objecttype) %(*objectname) %(refname)"],
+        [
+            "git",
+            "for-each-ref",
+            "refs/tags",
+            "--format=%(objecttype) %(*objectname) %(refname)",
+        ],
         cwd=repo,
     ).stdout.decode()
     for line in refs.splitlines():
@@ -128,6 +146,7 @@ def clone(url: str, dest: str):
     if token:
         # pass the token as an HTTP header instead of embedding it in the URL (keeps it out of .git/config)
         import base64
+
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         cmd += ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
     run(cmd + ["clone", "--quiet", "--no-checkout", url, dest])
@@ -161,7 +180,11 @@ def verify_and_package(repo_url: str, ref: str, current_commit: str | None):
 
         repo = os.path.join(work, "repo")
         clone(repo_url, repo)
-        commit = run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo).stdout.decode().strip()
+        commit = (
+            run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo)
+            .stdout.decode()
+            .strip()
+        )
 
         signers = signers_of(repo, commit, gnupghome, trusted)
         if len(signers) < REQUIRED_SIGNERS:
@@ -172,7 +195,11 @@ def verify_and_package(repo_url: str, ref: str, current_commit: str | None):
 
         if current_commit and not ALLOW_ROLLBACK and current_commit != commit:
             # Refuse to deploy an older (but validly signed) commit — prevents rollback attacks
-            p = run(["git", "merge-base", "--is-ancestor", current_commit, commit], cwd=repo, check=False)
+            p = run(
+                ["git", "merge-base", "--is-ancestor", current_commit, commit],
+                cwd=repo,
+                check=False,
+            )
             if p.returncode != 0:
                 raise VerificationError(
                     f"{commit} does not descend from deployed commit {current_commit} (rollback blocked)"
@@ -201,8 +228,15 @@ def handler(event, context):
     if event.get("dry_run"):
         return {"result": "VERIFIED (dry run)", **summary}
 
-    resp = lam.update_function_code(FunctionName=TARGET_FUNCTION, ZipFile=zip_bytes, Publish=True)
+    resp = lam.update_function_code(
+        FunctionName=TARGET_FUNCTION, ZipFile=zip_bytes, Publish=True
+    )
     lam.tag_resource(Resource=fn_arn, Tags={COMMIT_TAG_KEY: commit})
-    result = {"result": "DEPLOYED", "version": resp.get("Version"), "code_sha256": resp.get("CodeSha256"), **summary}
+    result = {
+        "result": "DEPLOYED",
+        "version": resp.get("Version"),
+        "code_sha256": resp.get("CodeSha256"),
+        **summary,
+    }
     print(json.dumps(result))
     return result

@@ -2,7 +2,10 @@
 FROM public.ecr.aws/lambda/python:3.12
 
 # AL2023-based image: dnf is microdnf. --allowerasing swaps gnupg2-minimal for full gnupg2 if present.
-RUN dnf install -y --allowerasing git-core gnupg2 && dnf clean all
+RUN PM=$(command -v dnf || command -v microdnf) \
+    && $PM install -y git-core gnupg2-minimal \
+    && $PM clean all \
+    && git --version && gpg --version | head -1
 
 # Lambda's filesystem is read-only except /tmp
 ENV HOME=/tmp
